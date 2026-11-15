@@ -120,11 +120,16 @@ class DatabaseManager:
         self.db_path = str(db_path)
         self._is_memory = self.db_path == ":memory:"
         self._memory_conn: Optional[sqlite3.Connection] = None
+        self._ephemeral_conn: Optional[sqlite3.Connection] = None
 
         if not self._is_memory:
             parent_dir = os.path.dirname(os.path.abspath(self.db_path))
             if parent_dir:
                 os.makedirs(parent_dir, exist_ok=True)
+            # Rå hovedbokstransaksjoner holdes kun i RAM (aldri på disk) iht. PRD NFR-3.1 / FR-8.1
+            self._ephemeral_conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._ephemeral_conn.row_factory = sqlite3.Row
+            self._ephemeral_conn.execute("PRAGMA foreign_keys = ON;")
         else:
             self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
             self._memory_conn.row_factory = sqlite3.Row
@@ -159,16 +164,37 @@ class DatabaseManager:
             finally:
                 conn.close()
 
+    @contextmanager
+    def _ledger_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        """
+        Returnerer in-memory-tilkoblingen som brukes til hovedbokstransaksjoner (RAM).
+        Sikrer at enkelttransaksjoner fra Hovedbok aldri skrives til disk-filen (PRD NFR-3.1).
+        """
+        target_conn = self._memory_conn if self._is_memory else self._ephemeral_conn
+        assert target_conn is not None
+        try:
+            yield target_conn
+            target_conn.commit()
+        except Exception:
+            target_conn.rollback()
+            raise
+
     def close(self) -> None:
-        """Lukker in-memory-tilkobling dersom den er aktiv."""
+        """Lukker in-memory-tilkoblinger dersom de er aktive."""
         if self._memory_conn is not None:
             self._memory_conn.close()
             self._memory_conn = None
+        if self._ephemeral_conn is not None:
+            self._ephemeral_conn.close()
+            self._ephemeral_conn = None
 
     def init_schema(self) -> None:
-        """Oppretter alle 6 relasjonstabeller og indekser dersom de ikke eksisterer."""
+        """Oppretter alle relasjonstabeller og indekser dersom de ikke eksisterer."""
         with self._connection() as conn:
             conn.executescript(SCHEMA_SQL)
+        if self._ephemeral_conn is not None:
+            self._ephemeral_conn.executescript(SCHEMA_SQL)
+            self._ephemeral_conn.commit()
 
     @staticmethod
     def compute_run_hash(company_name: str, sb_df: pd.DataFrame, hb_df: pd.DataFrame) -> str:
@@ -192,6 +218,121 @@ class DatabaseManager:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    def _sync_ephemeral_ledger(
+        self,
+        run_id: int,
+        run_hash: str,
+        company_name: str,
+        period_label: str,
+        now_iso: str,
+        sb_filename: str,
+        hb_filename: str,
+        is_reconciled: int,
+        discrepancy_count: int,
+        account_names: Dict[str, str],
+        recon_table: Optional[pd.DataFrame],
+        sb_lookup: Dict[str, Tuple[float, float]],
+        hb_df: pd.DataFrame,
+    ) -> None:
+        """
+        Synkroniserer kontoplan, IB-saldoer og rå hovedbokstransaksjoner utelukkende i RAM
+        slik at SQLite Window Functions fungerer i aktiv sesjon uten å lagre rådata på disk.
+        """
+        if self._is_memory or self._ephemeral_conn is None:
+            return
+
+        with self._ledger_connection() as econn:
+            exists = econn.execute(
+                "SELECT 1 FROM analysis_runs WHERE run_id = ?",
+                (int(run_id),),
+            ).fetchone()
+            if exists is not None:
+                return
+
+            econn.execute(
+                """
+                INSERT INTO analysis_runs (
+                    run_id, run_hash, company_name, period_label, created_at,
+                    sb_filename, hb_filename, is_reconciled, discrepancy_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(run_id),
+                    run_hash,
+                    str(company_name or "Selskap AS").strip(),
+                    str(period_label or "Ukjent periode").strip(),
+                    now_iso,
+                    str(sb_filename or "saldobalanse.csv"),
+                    str(hb_filename or "hovedbok.csv"),
+                    is_reconciled,
+                    discrepancy_count,
+                ),
+            )
+
+            for acc_no, acc_name in account_names.items():
+                ns_class = _extract_ns4102_class(acc_no)
+                ns_cat = map_to_ns4102(acc_no)
+                econn.execute(
+                    """
+                    INSERT INTO accounts (account_no, account_name, ns4102_class, ns4102_category)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(account_no) DO UPDATE SET
+                        account_name = CASE
+                            WHEN excluded.account_name != '' THEN excluded.account_name
+                            ELSE accounts.account_name
+                        END,
+                        ns4102_class = excluded.ns4102_class,
+                        ns4102_category = excluded.ns4102_category
+                    """,
+                    (acc_no, acc_name or f"Konto {acc_no}", ns_class, ns_cat),
+                )
+
+            if isinstance(recon_table, pd.DataFrame) and not recon_table.empty:
+                for _, r in recon_table.iterrows():
+                    acc_no = str(r["Konto"]).strip().split(".")[0]
+                    d_val, c_val = sb_lookup.get(acc_no, (0.0, 0.0))
+                    econn.execute(
+                        """
+                        INSERT INTO trial_balance_entries (
+                            run_id, account_no, ib, debit, credit, ub,
+                            net_hb, calculated_ub, discrepancy
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            int(run_id),
+                            acc_no,
+                            float(r.get("IB", 0.0) or 0.0),
+                            d_val,
+                            c_val,
+                            float(r.get("UB", 0.0) or 0.0),
+                            float(r.get("Netto_HB", 0.0) or 0.0),
+                            float(r.get("Beregnet_UB", 0.0) or 0.0),
+                            float(r.get("Avvik", 0.0) or 0.0),
+                        ),
+                    )
+
+            if not hb_df.empty and "Konto" in hb_df.columns:
+                tx_rows = []
+                for _, r in hb_df.iterrows():
+                    acc_no = str(r["Konto"]).strip().split(".")[0]
+                    voucher_no = str(r.get("Bilagsnr", "") or "").strip()
+                    tx_date = str(r.get("Dato", "") or "").strip()
+                    desc = str(r.get("Beskrivelse", r.get("Kontonavn", "")) or "").strip()
+                    d_val = float(pd.to_numeric(r.get("Debet", 0.0), errors="coerce") or 0.0)
+                    c_val = float(pd.to_numeric(r.get("Kredit", 0.0), errors="coerce") or 0.0)
+                    tx_rows.append(
+                        (int(run_id), voucher_no, tx_date, acc_no, desc, d_val, c_val, d_val - c_val)
+                    )
+                econn.executemany(
+                    """
+                    INSERT INTO ledger_transactions (
+                        run_id, voucher_no, tx_date, account_no,
+                        description, debit, credit, net_amount
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    tx_rows,
+                )
+
     def save_or_get_analysis_run(
         self,
         company_name: str,
@@ -205,12 +346,42 @@ class DatabaseManager:
         recommendations: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[int, bool]:
         """
-        Lagrer en komplett regnskapsanalyse (kontoplan, SB, HB, nøkkeltall og lønnsomhetsråd)
-        atomisk i SQLite. Dersom identisk `run_hash` allerede finnes, returneres `(eksisterende_run_id, False)`.
+        Lagrer aggregerte regnskapsdata (kontoplan, SB, nøkkeltall og lønnsomhetsråd)
+        atomisk i SQLite, mens rå hovedbokstransaksjoner holdes utelukkende i RAM (`:memory:`).
+        Dersom identisk `run_hash` allerede finnes, returneres `(eksisterende_run_id, False)`.
         Returnerer `(run_id, created_new)`.
         """
         run_hash = self.compute_run_hash(company_name, sb_df, hb_df)
         recs = recommendations or []
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        is_reconciled = 1 if recon_result.get("is_reconciled", False) else 0
+        discrepancy_count = int(recon_result.get("discrepancy_count", 0))
+
+        # Forbered kontoplan og SB-oppslag
+        account_names: Dict[str, str] = {}
+        for source_df in (sb_df, hb_df):
+            if "Konto" in source_df.columns:
+                for _, row in source_df.iterrows():
+                    acc_no = str(row["Konto"]).strip().split(".")[0]
+                    acc_name = str(row.get("Kontonavn", "") or "").strip()
+                    if acc_no and (acc_no not in account_names or (not account_names[acc_no] and acc_name)):
+                        account_names[acc_no] = acc_name
+
+        recon_table = recon_result.get("reconciliation_table")
+        if isinstance(recon_table, pd.DataFrame) and "Konto" in recon_table.columns:
+            for _, row in recon_table.iterrows():
+                acc_no = str(row["Konto"]).strip().split(".")[0]
+                acc_name = str(row.get("Kontonavn", "") or "").strip()
+                if acc_no and acc_no not in account_names:
+                    account_names[acc_no] = acc_name
+
+        sb_lookup: Dict[str, Tuple[float, float]] = {}
+        if "Konto" in sb_df.columns:
+            for _, r in sb_df.iterrows():
+                acc_key = str(r["Konto"]).strip().split(".")[0]
+                d_val = float(pd.to_numeric(r.get("Debet", 0.0), errors="coerce") or 0.0)
+                c_val = float(pd.to_numeric(r.get("Kredit", 0.0), errors="coerce") or 0.0)
+                sb_lookup[acc_key] = (d_val, c_val)
 
         with self._connection() as conn:
             existing = conn.execute(
@@ -218,11 +389,23 @@ class DatabaseManager:
                 (run_hash,),
             ).fetchone()
             if existing is not None:
-                return int(existing["run_id"]), False
-
-            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-            is_reconciled = 1 if recon_result.get("is_reconciled", False) else 0
-            discrepancy_count = int(recon_result.get("discrepancy_count", 0))
+                existing_run_id = int(existing["run_id"])
+                self._sync_ephemeral_ledger(
+                    existing_run_id,
+                    run_hash,
+                    company_name,
+                    period_label,
+                    now_iso,
+                    sb_filename,
+                    hb_filename,
+                    is_reconciled,
+                    discrepancy_count,
+                    account_names,
+                    recon_table,
+                    sb_lookup,
+                    hb_df,
+                )
+                return existing_run_id, False
 
             cur = conn.execute(
                 """
@@ -244,24 +427,7 @@ class DatabaseManager:
             )
             run_id = int(cur.lastrowid)
 
-            # 1. Oppdater/sett inn kontoer (accounts) fra både SB og HB
-            account_names: Dict[str, str] = {}
-            for source_df in (sb_df, hb_df):
-                if "Konto" in source_df.columns:
-                    for _, row in source_df.iterrows():
-                        acc_no = str(row["Konto"]).strip().split(".")[0]
-                        acc_name = str(row.get("Kontonavn", "") or "").strip()
-                        if acc_no and (acc_no not in account_names or (not account_names[acc_no] and acc_name)):
-                            account_names[acc_no] = acc_name
-
-            recon_table = recon_result.get("reconciliation_table")
-            if isinstance(recon_table, pd.DataFrame) and "Konto" in recon_table.columns:
-                for _, row in recon_table.iterrows():
-                    acc_no = str(row["Konto"]).strip().split(".")[0]
-                    acc_name = str(row.get("Kontonavn", "") or "").strip()
-                    if acc_no and acc_no not in account_names:
-                        account_names[acc_no] = acc_name
-
+            # 1. Oppdater/sett inn kontoer (accounts)
             for acc_no, acc_name in account_names.items():
                 ns_class = _extract_ns4102_class(acc_no)
                 ns_cat = map_to_ns4102(acc_no)
@@ -280,15 +446,7 @@ class DatabaseManager:
                     (acc_no, acc_name or f"Konto {acc_no}", ns_class, ns_cat),
                 )
 
-            # 2. Lagre saldobalanselinjer koblet med avstemmingskolonner
-            sb_lookup: Dict[str, Tuple[float, float]] = {}
-            if "Konto" in sb_df.columns:
-                for _, r in sb_df.iterrows():
-                    acc_key = str(r["Konto"]).strip().split(".")[0]
-                    d_val = float(pd.to_numeric(r.get("Debet", 0.0), errors="coerce") or 0.0)
-                    c_val = float(pd.to_numeric(r.get("Kredit", 0.0), errors="coerce") or 0.0)
-                    sb_lookup[acc_key] = (d_val, c_val)
-
+            # 2. Lagre aggregerte saldobalanselinjer koblet med avstemmingskolonner
             if isinstance(recon_table, pd.DataFrame) and not recon_table.empty:
                 for _, r in recon_table.iterrows():
                     acc_no = str(r["Konto"]).strip().split(".")[0]
@@ -313,8 +471,8 @@ class DatabaseManager:
                         ),
                     )
 
-            # 3. Lagre hovedbokstransaksjoner
-            if not hb_df.empty and "Konto" in hb_df.columns:
+            # 3. Rå hovedbokstransaksjoner lagres KUN i RAM (:memory:), aldri på disk-SQLite
+            if self._is_memory and not hb_df.empty and "Konto" in hb_df.columns:
                 tx_rows = []
                 for _, r in hb_df.iterrows():
                     acc_no = str(r["Konto"]).strip().split(".")[0]
@@ -336,7 +494,7 @@ class DatabaseManager:
                     tx_rows,
                 )
 
-            # 4. Lagre deterministiske nøkkeltall og lønnsomhetsråd
+            # 4. Lagre deterministiske nøkkeltall og lønnsomhetsråd (aggregerte data)
             conn.execute(
                 """
                 INSERT INTO financial_metrics (
@@ -363,7 +521,22 @@ class DatabaseManager:
                 ),
             )
 
-            return run_id, True
+        self._sync_ephemeral_ledger(
+            run_id,
+            run_hash,
+            company_name,
+            period_label,
+            now_iso,
+            sb_filename,
+            hb_filename,
+            is_reconciled,
+            discrepancy_count,
+            account_names,
+            recon_table,
+            sb_lookup,
+            hb_df,
+        )
+        return run_id, True
 
     def save_ai_insight(self, run_id: int, commentary: Any, is_mock: bool = True) -> None:
         """
@@ -435,7 +608,7 @@ class DatabaseManager:
 
     def get_run_details(self, run_id: int) -> Optional[Dict[str, Any]]:
         """
-        Henter fullstendig lagret informasjon (metadata, SB, HB, metrics, lønnsomhetsråd og KI-rapport)
+        Henter fullstendig lagret informasjon (metadata, SB, HB fra RAM, metrics, lønnsomhetsråd og KI-rapport)
         for en gitt `run_id`.
         """
         with self._connection() as conn:
@@ -467,7 +640,18 @@ class DatabaseManager:
                 (int(run_id),),
             ).fetchall()
 
-            hb_rows = conn.execute(
+            fm_row = conn.execute(
+                "SELECT full_metrics_json, recommendations_json FROM financial_metrics WHERE run_id = ?",
+                (int(run_id),),
+            ).fetchone()
+
+            ai_row = conn.execute(
+                "SELECT is_mock, created_at, commentary_json FROM ai_insights WHERE run_id = ?",
+                (int(run_id),),
+            ).fetchone()
+
+        with self._ledger_connection() as lconn:
+            hb_rows = lconn.execute(
                 """
                 SELECT
                     lt.voucher_no AS Bilagsnr,
@@ -486,16 +670,6 @@ class DatabaseManager:
                 """,
                 (int(run_id),),
             ).fetchall()
-
-            fm_row = conn.execute(
-                "SELECT full_metrics_json, recommendations_json FROM financial_metrics WHERE run_id = ?",
-                (int(run_id),),
-            ).fetchone()
-
-            ai_row = conn.execute(
-                "SELECT is_mock, created_at, commentary_json FROM ai_insights WHERE run_id = ?",
-                (int(run_id),),
-            ).fetchone()
 
         metrics_dict = json.loads(fm_row["full_metrics_json"]) if fm_row else {}
         recs_list = json.loads(fm_row["recommendations_json"]) if fm_row else []
@@ -524,7 +698,7 @@ class DatabaseManager:
         search_text: Optional[str] = None,
     ) -> pd.DataFrame:
         """
-        Kjører filtrert SQL-spørring mot Hovedboken med SQLite Window Function
+        Kjører filtrert SQL-spørring mot Hovedboken (i RAM) med SQLite Window Function
         for deterministisk løpende saldo per konto (IB + kumulativ netto bevegelse).
         """
         base_sql = """
@@ -574,8 +748,8 @@ class DatabaseManager:
 
         base_sql += " ORDER BY Dato ASC, tx_id ASC"
 
-        with self._connection() as conn:
-            rows = conn.execute(base_sql, params).fetchall()
+        with self._ledger_connection() as lconn:
+            rows = lconn.execute(base_sql, params).fetchall()
         if not rows:
             return pd.DataFrame(
                 columns=[
@@ -597,4 +771,26 @@ class DatabaseManager:
         """Sletter en kjøring og alle relaterte rader via ON DELETE CASCADE."""
         with self._connection() as conn:
             cur = conn.execute("DELETE FROM analysis_runs WHERE run_id = ?", (int(run_id),))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if not self._is_memory and self._ephemeral_conn is not None:
+            with self._ledger_connection() as lconn:
+                lconn.execute("DELETE FROM analysis_runs WHERE run_id = ?", (int(run_id),))
+        return deleted
+
+    def clear_all_history(self) -> int:
+        """
+        Sletter all lokal historikk (alle analysekjøringer, nøkkeltall, KI-rapporter,
+        saldobalanselinjer og kontoplan) fra SQLite-databasen og RAM (FR-8.3).
+        Returnerer antall slettede analysekjøringer.
+        """
+        with self._connection() as conn:
+            cur = conn.execute("DELETE FROM analysis_runs;")
+            deleted_count = int(cur.rowcount or 0)
+            conn.execute("DELETE FROM accounts;")
+        if not self._is_memory and self._ephemeral_conn is not None:
+            with self._ledger_connection() as lconn:
+                lconn.execute("DELETE FROM analysis_runs;")
+                lconn.execute("DELETE FROM accounts;")
+        return deleted_count
+
+    delete_all_analysis_runs = clear_all_history

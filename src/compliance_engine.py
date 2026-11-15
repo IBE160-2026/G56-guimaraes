@@ -162,6 +162,9 @@ def calculate_detailed_financial_metrics(sb_df: pd.DataFrame) -> dict:
     # ikke er avsluttet mot 20xx, slik at Eiendeler = Reell EK + Gjeld balanserer.
     resultat_ub_sum = float(df[df['Konto_str'].str.startswith(('3', '4', '5', '6', '7', '8'))]['UB_num'].sum())
     udisponert_resultat_ub = -resultat_ub_sum
+    if abs(udisponert_resultat_ub) < 0.01 and abs(ordinart_resultat) > 0.01:
+        if np.isclose(bokfort_egenkapital_ub + ordinart_resultat + total_gjeld, totalkapital_ub, atol=1.0):
+            udisponert_resultat_ub = ordinart_resultat
     reell_egenkapital_ub = bokfort_egenkapital_ub + udisponert_resultat_ub
     if bokfort_egenkapital_ub == 0.0 and abs(udisponert_resultat_ub) < 0.01 and totalkapital_ub > total_gjeld:
         reell_egenkapital_ub = totalkapital_ub - total_gjeld
