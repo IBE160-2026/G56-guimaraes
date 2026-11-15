@@ -22,12 +22,34 @@ def render_history_and_trends() -> None:
         st.error("Databasemotoren er ikke initialisert.")
         return
 
+    cleared_msg = st.session_state.pop("history_cleared_msg", None)
+    if cleared_msg:
+        st.success(cleared_msg)
+
     runs_df = db.list_analysis_runs()
     if runs_df.empty:
         st.info("Ingen lagrede analyser funnet i SQLite-databasen ennå. Last inn et gyldig datasett på Side 1.")
         return
 
-    st.subheader(f"📋 Lagrede regnskapsanalyser ({len(runs_df)} kjøring(er) i lokal database)")
+    head_col1, head_col2 = st.columns([3, 1])
+    with head_col1:
+        st.subheader(f"📋 Lagrede regnskapsanalyser ({len(runs_df)} kjøring(er) i lokal database)")
+    with head_col2:
+        if st.button(
+            "🗑️ Slett all historikk",
+            type="secondary",
+            use_container_width=True,
+            key="btn_clear_all_history",
+            help="Tømmer hele den lokale SQLite-databasen for lagrede analyseresultater og nøkkeltall (FR-8.3).",
+        ):
+            deleted_count = db.clear_all_history()
+            st.session_state.pop("active_ai_report", None)
+            st.session_state.pop("report_context_key", None)
+            st.session_state["skip_auto_sync_once"] = True
+            st.session_state["history_cleared_msg"] = (
+                f"All lagret historikk ({deleted_count} kjøring(er)) er slettet fra SQLite-databasen."
+            )
+            st.rerun()
 
     display_df = runs_df.copy()
     display_df["Avstemt"] = display_df["is_reconciled"].apply(lambda x: "✅ Godkjent" if x else "❌ Avvik")

@@ -12,7 +12,7 @@ from html_report import (
     RfqBiddingModel,
     generate_management_html,
 )
-from llm_integration import ManagementCommentary, generate_management_report
+from llm_integration import FALLBACK_UI_WARNING, ManagementCommentary, generate_management_report
 from pdf_generator import generate_management_pdf
 
 
@@ -82,10 +82,14 @@ def render_ai_advisor_and_export() -> None:
                 )
                 st.write("✅ Strukturert `ManagementCommentary` validert mot Pydantic-skjema og kryssavstemming.")
                 st.session_state["active_ai_report"] = report
+                is_fallback_report = bool(getattr(report, "is_fallback", False))
                 if db is not None and run_id is not None:
-                    db.save_ai_insight(run_id, report, is_mock=use_mock_ai)
+                    db.save_ai_insight(run_id, report, is_mock=(use_mock_ai or is_fallback_report))
                     st.write(f"🗄️ KI-innsikt lagret til lokal SQLite-historikk (Kjøring #{run_id}).")
-                status.update(label="✅ KI-analyse ferdigstilt!", state="complete", expanded=False)
+                if is_fallback_report:
+                    status.update(label=f"⚠️ {FALLBACK_UI_WARNING} – deterministisk reserve-rapport brukt", state="complete", expanded=False)
+                else:
+                    status.update(label="✅ KI-analyse ferdigstilt!", state="complete", expanded=False)
             except Exception as e:
                 status.update(label="❌ Feil under generering av rapport", state="error", expanded=True)
                 st.error(f"Feil ved generering av rapport: {e}")
@@ -96,6 +100,8 @@ def render_ai_advisor_and_export() -> None:
         st.session_state["active_ai_report"] = report
 
     if report is not None:
+        if getattr(report, "is_fallback", False):
+            st.warning(f"⚠️ {getattr(report, 'fallback_warning', '') or FALLBACK_UI_WARNING}")
         st.markdown("### 🏆 Hovedkonklusjon")
         if not recon_result["is_reconciled"]:
             st.error(report.hovedkonklusjon)

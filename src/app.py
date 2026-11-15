@@ -267,29 +267,30 @@ if sb_df is not None and hb_df is not None:
         workspace["recommendations"] = recommendations
         workspace["period_label"] = period_label
 
-        run_id, _ = db.save_or_get_analysis_run(
-            company_name=company_name,
-            period_label=period_label,
-            sb_filename=sb_source_name or "saldobalanse.csv",
-            hb_filename=hb_source_name or "hovedbok.csv",
-            sb_df=sb_mapped,
-            hb_df=hb_df,
-            recon_result=workspace["recon_result"],
-            metrics=metrics,
-            recommendations=recommendations,
-        )
-        workspace["run_id"] = run_id
+        if not st.session_state.pop("skip_auto_sync_once", False):
+            run_id, _ = db.save_or_get_analysis_run(
+                company_name=company_name,
+                period_label=period_label,
+                sb_filename=sb_source_name or "saldobalanse.csv",
+                hb_filename=hb_source_name or "hovedbok.csv",
+                sb_df=sb_mapped,
+                hb_df=hb_df,
+                recon_result=workspace["recon_result"],
+                metrics=metrics,
+                recommendations=recommendations,
+            )
+            workspace["run_id"] = run_id
 
-        # Synkroniser tilstandsnøkkel for KI-rapport (gjenopprett lagret KI-rapport fra SQLite ved behov)
-        context_key = f"run_{run_id}_mock_{use_mock_ai}"
-        if st.session_state.get("report_context_key") != context_key:
-            st.session_state.pop("active_ai_report", None)
-            st.session_state["report_context_key"] = context_key
-            saved_details = db.get_run_details(run_id)
-            if saved_details and saved_details.get("ai_insight"):
-                ai_saved = saved_details["ai_insight"]
-                if bool(ai_saved["is_mock"]) == bool(use_mock_ai):
-                    st.session_state["active_ai_report"] = ManagementCommentary(**ai_saved["commentary"])
+            # Synkroniser tilstandsnøkkel for KI-rapport (gjenopprett lagret KI-rapport fra SQLite ved behov)
+            context_key = f"run_{run_id}_mock_{use_mock_ai}"
+            if st.session_state.get("report_context_key") != context_key:
+                st.session_state.pop("active_ai_report", None)
+                st.session_state["report_context_key"] = context_key
+                saved_details = db.get_run_details(run_id)
+                if saved_details and saved_details.get("ai_insight"):
+                    ai_saved = saved_details["ai_insight"]
+                    if bool(ai_saved["is_mock"]) == bool(use_mock_ai):
+                        st.session_state["active_ai_report"] = ManagementCommentary(**ai_saved["commentary"])
 
 st.session_state["workspace"] = workspace
 

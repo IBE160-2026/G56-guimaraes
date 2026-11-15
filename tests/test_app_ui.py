@@ -198,3 +198,47 @@ class TestMultipageArchitectureAndEndToEnd:
         history_df = db.list_analysis_runs()
         assert len(history_df) == 2
         assert int(history_df["has_ai_report"].sum()) == 1
+
+    def test_ui_renders_fallback_warning_and_supports_clear_all_history(self, tmp_path, monkeypatch):
+        """
+        Tester STORY-3.3 AK 4 (st.warning ved fallback) og FR-8.3 («Slett all historikk»)
+        ende-til-ende via Streamlit AppTest.
+        """
+        from streamlit.testing.v1 import AppTest
+        from llm_integration import FALLBACK_UI_WARNING
+
+        db_path = tmp_path / "ui_apptest.db"
+        monkeypatch.setenv("G56_DB_PATH", str(db_path))
+
+        app_file = os.path.abspath(os.path.join(os.path.dirname(__file__), "../src/app.py"))
+        at = AppTest.from_file(app_file, default_timeout=20)
+        at.run()
+        assert not at.exception
+
+        # 1. Naviger til KI-Rådgiver & Eksport og sjekk at fallback-rapport trigger st.warning
+        at.sidebar.radio[0].set_value("💡 7. KI-Rådgiver & Eksport").run()
+        assert not at.exception
+
+        # Slå av Mock KI og simuler fallback ved manglende/feilende API ved å sette is_fallback=True på rapporten
+        ws = at.session_state["workspace"]
+        fallback_report = generate_management_report(ws["sb_mapped"], recon_result=ws["recon_result"], mock_mode=True)
+        fallback_report = fallback_report.model_copy(
+            update={"is_fallback": True, "fallback_warning": f"{FALLBACK_UI_WARNING}: TimeoutError"}
+        )
+        at.session_state["active_ai_report"] = fallback_report
+        at.run()
+        assert not at.exception
+        warning_texts = [w.value for w in at.warning]
+        assert any(FALLBACK_UI_WARNING in txt for txt in warning_texts)
+
+        # 2. Naviger til Historikk & Trendanalyse og trykk «Slett all historikk»
+        at.sidebar.radio[0].set_value("🗄️ 8. Historikk & Trendanalyse").run()
+        assert not at.exception
+        clear_btns = [b for b in at.button if "Slett all historikk" in b.label]
+        assert len(clear_btns) == 1
+        clear_btns[0].click().run()
+        assert not at.exception
+
+        assert at.session_state["db_manager"].list_analysis_runs().empty
+        success_texts = [s.value for s in at.success]
+        assert any("slettet" in txt.lower() for txt in success_texts)

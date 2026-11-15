@@ -71,6 +71,25 @@ class ManagementCommentary(BaseModel):
     )
 
 
+_GENERIC_ACCOUNT_TERMS: Set[str] = {
+    "salg",
+    "salgsinntekt",
+    "salgsinntekter",
+    "varekostnad",
+    "lønnskostnad",
+    "lonnskostnad",
+    "bank",
+    "bankinnskudd",
+    "kundefordringer",
+    "leverandørgjeld",
+    "egenkapital",
+    "annen egenkapital",
+    "driftsinntekter",
+    "driftskostnader",
+    "arbeidskapital",
+}
+
+
 def sanitize_llm_payload(
     payload: Any,
     forbidden_terms: Optional[List[str]] = None,
@@ -100,7 +119,7 @@ def sanitize_llm_payload(
         text = _FNR_RE.sub("[ANONYMISERT_ID]", text)
         text = _EMAIL_RE.sub("[ANONYMISERT_EPOST]", text)
         for term in terms:
-            pattern = re.compile(re.escape(term), re.IGNORECASE)
+            pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
             text = pattern.sub("[ANONYMISERT]", text)
         return text
 
@@ -151,7 +170,7 @@ def build_financial_context(
     ]
     deterministic_recs = generate_profitability_recommendations(metrics, drivers_for_recs)
 
-    # Samle alle kontonavn og evt. selskapsnavn/org.nr. for eksplisitt stripping
+    # Samle alle spesifikke kontonavn og evt. selskapsnavn/org.nr. for eksplisitt stripping
     forbidden_terms: List[str] = []
     if company_name:
         forbidden_terms.append(str(company_name))
@@ -161,7 +180,7 @@ def build_financial_context(
         if isinstance(source_df, pd.DataFrame) and "Kontonavn" in source_df.columns:
             for name_val in source_df["Kontonavn"].dropna().unique():
                 s_val = str(name_val).strip()
-                if len(s_val) >= 3:
+                if len(s_val) >= 3 and s_val.lower() not in _GENERIC_ACCOUNT_TERMS:
                     forbidden_terms.append(s_val)
 
     # Avstemmingsstatus fra Hovedboken (kun kontonummer, beløp og prosentvis avvik — uten kontonavn)
@@ -236,6 +255,10 @@ def build_financial_context(
     assert "kontonavn" not in serialized_lower, "PERSONVERNBRUDD: Kontonavn lekker til KI-payload!"
     assert "selskapsnavn" not in serialized_lower, "PERSONVERNBRUDD: Selskapsnavn lekker til KI-payload!"
     assert "organisasjonsnummer" not in serialized_lower, "PERSONVERNBRUDD: Organisasjonsnummer lekker til KI-payload!"
+    if company_name and len(str(company_name).strip()) >= 3:
+        assert str(company_name).strip().lower() not in serialized_lower, "PERSONVERNBRUDD: Selskapsnavn lekker til KI-payload!"
+    if org_nr and len(str(org_nr).strip()) >= 3:
+        assert str(org_nr).strip().lower() not in serialized_lower, "PERSONVERNBRUDD: Organisasjonsnummer lekker til KI-payload!"
     assert isinstance(payload["nokkeltall"]["Driftsresultat_EBIT_NOK"], (int, float)), "FIREWALL BRUDD: EBIT må være deterministisk tall!"
     assert isinstance(payload["soliditet_og_rentabilitet"]["Egenkapitalandel_prosent"], (int, float)), "FIREWALL BRUDD: Egenkapitalandel må være deterministisk tall!"
 

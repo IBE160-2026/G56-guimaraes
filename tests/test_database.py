@@ -137,3 +137,47 @@ class TestDatabaseLayer:
         assert deleted is True
         assert db.get_run_details(run_id) is None
         assert db.list_analysis_runs().empty
+
+    def test_clear_all_history_empties_all_tables(self, tmp_path, sample_bundle):
+        """Tester FR-8.3: clear_all_history tømmer alle analyseresultater, nøkkeltall, KI-innsikt og kontoer."""
+        db_file = tmp_path / "g56_clear_all_test.db"
+        sb, hb, recon, metrics, recs, period = sample_bundle
+        db = DatabaseManager(db_path=db_file)
+
+        run_id_1, _ = db.save_or_get_analysis_run(
+            company_name="Bedrift 1 AS",
+            period_label=period,
+            sb_filename="sb1.csv",
+            hb_filename="hb1.csv",
+            sb_df=sb,
+            hb_df=hb,
+            recon_result=recon,
+            metrics=metrics,
+            recommendations=recs,
+        )
+        run_id_2, _ = db.save_or_get_analysis_run(
+            company_name="Bedrift 2 AS",
+            period_label="2026-02",
+            sb_filename="sb2.csv",
+            hb_filename="hb2.csv",
+            sb_df=sb,
+            hb_df=hb,
+            recon_result=recon,
+            metrics=metrics,
+            recommendations=recs,
+        )
+        report = generate_management_report(sb, recon_result=recon, mock_mode=True, hb_df=hb)
+        db.save_ai_insight(run_id_1, report, is_mock=True)
+
+        assert len(db.list_analysis_runs()) == 2
+
+        deleted_count = db.clear_all_history()
+        assert deleted_count == 2
+        assert db.list_analysis_runs().empty
+        assert db.get_run_details(run_id_1) is None
+        assert db.get_run_details(run_id_2) is None
+
+        with db._connection() as conn:
+            for table in ("analysis_runs", "accounts", "trial_balance_entries", "financial_metrics", "ai_insights"):
+                cnt = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                assert cnt == 0

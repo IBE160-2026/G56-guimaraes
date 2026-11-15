@@ -422,5 +422,162 @@ class TestReportingAndExport:
         with pytest.raises(ValueError, match="Ugyldig report_type"):
             generate_management_html("ProfilTest AS", report, metrics, recon_res, recs, report_type="ukjent")
 
+    @pytest.mark.parametrize(
+        "exc_factory",
+        [
+            lambda: TimeoutError("OpenAI timeout etter 15s"),
+            lambda: RuntimeError("HTTP 500 Internal Server Error"),
+            lambda: ValueError("Ugyldig JSON fra modell"),
+        ],
+    )
+    def test_live_api_errors_trigger_deterministic_fallback_without_retries(self, sample_mapped_df, exc_factory):
+        """
+        Tester FR-3.4 / NFR-1.3 / STORY-3.3 AK 1:
+        Ved timeout, HTTP 500 eller ugyldig JSON skal systemet gjøre maks 1 API-kall,
+        ikke krasje, og returnere deterministisk mock-rapport med fallback-flagg og UI-advarsel.
+        """
+        from unittest.mock import MagicMock, patch
+        from llm_integration import FALLBACK_UI_WARNING
+
+        recon_mock = {"is_reconciled": True, "discrepancy_count": 0}
+        with patch("llm_integration.OpenAI") as mock_openai_cls:
+            mock_client = MagicMock()
+            mock_client.beta.chat.completions.parse.side_effect = exc_factory()
+            mock_openai_cls.return_value = mock_client
+
+            report = generate_management_report(
+                sample_mapped_df,
+                recon_result=recon_mock,
+                api_key="sk-test-valid-key",
+                mock_mode=False,
+            )
+
+            assert isinstance(report, ManagementCommentary)
+            assert report.is_fallback is True
+            assert FALLBACK_UI_WARNING in report.fallback_warning
+            assert "110 000 NOK" in report.hovedkonklusjon
+            mock_client.beta.chat.completions.parse.assert_called_once()
+
+    def test_live_api_empty_parsed_response_triggers_fallback(self, sample_mapped_df):
+        """Tester at tom/ugyldig strukturert respons (parsed=None) gir automatisk fallback uten nytt API-kall."""
+        from unittest.mock import MagicMock, patch
+        from llm_integration import FALLBACK_UI_WARNING
+
+        recon_mock = {"is_reconciled": True, "discrepancy_count": 0}
+        mock_completion = MagicMock()
+        mock_completion.choices = [MagicMock()]
+        mock_completion.choices[0].message.parsed = None
+
+        with patch("llm_integration.OpenAI") as mock_openai_cls:
+            mock_client = MagicMock()
+            mock_client.beta.chat.completions.parse.return_value = mock_completion
+            mock_openai_cls.return_value = mock_client
+
+            report = generate_management_report(
+                sample_mapped_df,
+                recon_result=recon_mock,
+                api_key="sk-test-valid-key",
+                mock_mode=False,
+            )
+
+            assert report.is_fallback is True
+            assert FALLBACK_UI_WARNING in report.fallback_warning
+            mock_client.beta.chat.completions.parse.assert_called_once()
+
+    def test_hallucinated_monetary_amount_rejected_and_falls_back(self, sample_mapped_df):
+        """
+        Tester FR-3.5 / STORY-3.3 AK 2–3:
+        Hallusinerte pengebeløp i KI-teksten skal forkastes og utløse fallback til deterministisk mock-rapport,
+        mens gyldige beløp fra Metrics-payloaden skal godkjennes uten fallback.
+        """
+        from unittest.mock import MagicMock, patch
+        from llm_integration import FALLBACK_UI_WARNING, build_financial_context, verify_no_hallucinated_amounts
+
+        recon_mock = {"is_reconciled": True, "discrepancy_count": 0}
+        valid_report = generate_management_report(sample_mapped_df, recon_result=recon_mock, mock_mode=True)
+        ctx = build_financial_context(sample_mapped_df, recon_mock)
+
+        # 1. Gyldige beløp i mock/live-tekst skal passere uten feil
+        verify_no_hallucinated_amounts(valid_report, ctx)
+
+        # 2. Hallusinert beløp (999 999 NOK) skal avvises direkte og i live-løpet trigge fallback
+        hallucinated = valid_report.model_copy(
+            update={"hovedkonklusjon": "Selskapet hadde et ekstraordinært utbytte på 999 999 NOK i perioden."}
+        )
+        with pytest.raises(ValueError, match="Hallusinasjon"):
+            verify_no_hallucinated_amounts(hallucinated, ctx)
+
+        mock_completion = MagicMock()
+        mock_completion.choices = [MagicMock()]
+        mock_completion.choices[0].message.parsed = hallucinated
+
+        with patch("llm_integration.OpenAI") as mock_openai_cls:
+            mock_client = MagicMock()
+            mock_client.beta.chat.completions.parse.return_value = mock_completion
+            mock_openai_cls.return_value = mock_client
+
+            result = generate_management_report(
+                sample_mapped_df,
+                recon_result=recon_mock,
+                api_key="sk-test-valid-key",
+                mock_mode=False,
+            )
+
+            assert result.is_fallback is True
+            assert FALLBACK_UI_WARNING in result.fallback_warning
+            assert "999 999" not in result.hovedkonklusjon
+            mock_client.beta.chat.completions.parse.assert_called_once()
+
+    def test_ai_firewall_strips_sensitive_company_and_account_info(self):
+        """
+        Tester FR-3.1 / NFR-3.2 / STORY-3.1 AK 1:
+        Selskapsnavn, org.nr., personnummer, e-post og spesifikke kontonavn skal strippes fra LLM-payload,
+        samtidig som generiske NS 4102-kategorier som 'Salgs- og Driftsinntekt' bevares intakt.
+        """
+        import json
+        from llm_integration import build_financial_context, sanitize_llm_payload
+
+        sb_sensitive = pd.DataFrame({
+            "Konto": ["1920", "3000", "4000", "5000"],
+            "Kontonavn": ["Klientkonto Nord AS", "Salg", "Varekostnad", "Lønn Ola Nordmann"],
+            "Debet": [200000.0, 0.0, 60000.0, 30000.0],
+            "Kredit": [120000.0, 200000.0, 0.0, 0.0],
+            "IB": [100000.0, 0.0, 0.0, 0.0],
+            "UB": [180000.0, -200000.0, 60000.0, 30000.0],
+            "NS4102_Kategori": [
+                "Eiendeler (NS 4102)",
+                "Salgs- og Driftsinntekt (NS 4102)",
+                "Driftskostnader (NS 4102)",
+                "Driftskostnader (NS 4102)",
+            ],
+        })
+        recon_mock = {"is_reconciled": True, "discrepancy_count": 0}
+        ctx = build_financial_context(
+            sb_sensitive,
+            recon_result=recon_mock,
+            company_name="Hemmelig Konsern AS",
+            org_nr="987 654 321",
+        )
+        serialized = json.dumps(ctx, ensure_ascii=False)
+
+        assert "Hemmelig Konsern AS" not in serialized
+        assert "987 654 321" not in serialized
+        assert "Klientkonto Nord AS" not in serialized
+        assert "Lønn Ola Nordmann" not in serialized
+        assert "Salgs- og Driftsinntekt (NS 4102)" in serialized
+
+        dirty = {
+            "selskapsnavn": "Hemmelig Konsern AS",
+            "kontonavn": "Lønn Ola Nordmann",
+            "tekst": "Kontakt daglig@leder.no eller 12345678901 for org NO 987 654 321 MVA og Salgs- og Driftsinntekt",
+        }
+        cleaned = sanitize_llm_payload(dirty, forbidden_terms=["Salg", "Hemmelig Konsern AS"])
+        assert "selskapsnavn" not in cleaned
+        assert "kontonavn" not in cleaned
+        assert "daglig@leder.no" not in cleaned["tekst"]
+        assert "12345678901" not in cleaned["tekst"]
+        assert "987 654 321" not in cleaned["tekst"]
+        assert "Salgs- og Driftsinntekt" in cleaned["tekst"]
+
 
 
