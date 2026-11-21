@@ -7,6 +7,7 @@ import io
 import os
 import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
 
 from app_logging import setup_app_logging
 from compliance_engine import (
@@ -46,6 +47,7 @@ def check_env_security() -> None:
         logger.warning(".env fil detektert. Verifiserer at den er ignorert av Git.")
 
 
+load_dotenv(override=False)
 check_env_security()
 
 st.set_page_config(
@@ -144,7 +146,15 @@ with st.sidebar:
     )
     openai_api_key = ""
     if not use_mock_ai:
-        openai_api_key = st.text_input("OpenAI API-nøkkel:", type="password")
+        env_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        manual_api_key = st.text_input(
+            "OpenAI API-nøkkel:",
+            type="password",
+            placeholder="Hentes fra OPENAI_API_KEY i .env hvis tom" if env_api_key else "sk-...",
+        )
+        openai_api_key = manual_api_key.strip() or env_api_key
+        if env_api_key and not manual_api_key.strip():
+            st.caption("🔑 Bruker `OPENAI_API_KEY` fra miljøvariabel / `.env`.")
 
 # Synkroniser aktivt regnskapsdatasett og lagre automatisk (SHA-256 deduplisert) i SQLite
 sb_df = None
